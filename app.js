@@ -19,12 +19,14 @@ function save(key, value) {
 
 const state = {
   apiKey: load("apiKey", ""),
-  prefs: load("prefs", { type: "movie", platforms: PLATFORMS.map(p => p.name), min: 7, ages: [], excluded: [16] }),
+  prefs: load("prefs", { type: "movie", platforms: PLATFORMS.map(p => p.name), min: 7, ages: [], excluded: [16], sort: "note", from: "", to: "" }),
   hidden: load("hidden", {}),
   later: load("later", {}),
   notes: load("notes", {}),
   results: null,
   shown: {},
+  queue: [],
+  pages: null, // numéros des pages TMDB restant à lire
   loading: false,
   error: "",
   generation: 0,
@@ -46,6 +48,19 @@ if (!state.prefs.ages) {
 
 // Ancienne pastille « Non indiqué » : ces titres sont désormais toujours affichés.
 state.prefs.ages = state.prefs.ages.filter(v => v !== "?");
+
+if (!state.prefs.sort) state.prefs.sort = "note";
+
+// Oublie les résultats : la prochaine ouverture de l'accueil relance la recherche.
+function resetSearch() {
+  state.results = null;
+  state.shown = {};
+  state.queue = [];
+  state.pages = null;
+  state.error = "";
+  state.loading = false;
+  state.generation++;
+}
 
 // Répare les séries enregistrées avec un mauvais type par la version précédente.
 for (const name of ["hidden", "later"]) {
@@ -128,8 +143,11 @@ async function loadGenres(type) {
   } catch { delete state.genres[type]; }
 }
 
+const shuffle = list => list.map(v => [Math.random(), v]).sort((a, b) => a[0] - b[0]).map(x => x[1]);
+
 async function search() {
-  const { type, min } = state.prefs;
+  const generation = state.generation;
+  const { type, min, excluded, sort, from, to } = state.prefs;
   const ids = selected().flatMap(p => p.ids);
   if (!ids.length) throw new Error("Choisissez au moins une plateforme.");
   const params = {
@@ -138,34 +156,45 @@ async function search() {
     with_watch_monetization_types: "flatrate",
     "vote_average.gte": min,
     "vote_count.gte": 200,
-    sort_by: "popularity.desc",
+    sort_by: sort === "random" ? "popularity.desc" : "vote_average.desc",
   };
-  const excluded = state.prefs.excluded;
   if (excluded.length) params.without_genres = excluded.join(",");
-  const first = await tmdb("/discover/" + type, params);
-  const pages = Math.min(first.total_pages, 500);
+  const date = type === "movie" ? "primary_release_date" : "first_air_date";
+  if (from) params[date + ".gte"] = from + "-01-01";
+  if (to) params[date + ".lte"] = to + "-12-31";
+
   const free = m => {
     const k = keyOf(type, m.id);
     return !state.hidden[k] && !state.later[k] && !state.shown[k] &&
       !(m.genre_ids || []).some(g => excluded.includes(g));
   };
-  const pool = new Map();
-  // Pages tirées au hasard, jusqu'à avoir assez de titres encore jamais proposés.
-  const order = Array.from({ length: pages }, (_, i) => i + 1).sort(() => Math.random() - 0.5);
-  for (const page of order.slice(0, 8)) {
-    const data = page === 1 ? first : await tmdb("/discover/" + type, { ...params, page });
-    data.results.filter(free).forEach(m => pool.set(m.id, m));
-    // Avec un filtre d'âge, une partie des titres sera écartée : il en faut davantage.
-    if (pool.size >= (state.prefs.ages.length ? BATCH * 6 : BATCH)) break;
-  }
-  const candidates = [...pool.values()].sort(() => Math.random() - 0.5).slice(0, BATCH * 6);
   const found = [];
-  for (let i = 0; i < candidates.length && found.length < BATCH; i += BATCH) {
-    const details = await Promise.all(candidates.slice(i, i + BATCH)
-      .map(async m => ({ ...(await getDetail(type, m.id)), type })));
+  let read = 0, examined = 0;
+  while (found.length < BATCH && examined < BATCH * 6 && generation === state.generation) {
+    if (!state.queue.length) {
+      if ((state.pages && !state.pages.length) || read >= 15) break;
+      const page = state.pages ? state.pages[0] : 1;
+      const data = await tmdb("/discover/" + type, { ...params, page });
+      if (generation !== state.generation) break;
+      if (!state.pages) {
+        const all = Array.from({ length: Math.min(data.total_pages, 500) }, (_, i) => i + 1);
+        state.pages = sort === "random" ? shuffle(all) : all;
+        if (state.pages[0] !== page) continue; // au hasard : on commence ailleurs qu'à la page 1
+      }
+      state.pages.shift();
+      read++;
+      state.queue = sort === "random" ? shuffle(data.results) : data.results;
+      continue;
+    }
+    const batch = state.queue.slice(0, BATCH - found.length);
+    const wanted = batch.filter(free);
+    const details = await Promise.all(wanted.map(async m => ({ ...(await getDetail(type, m.id)), type })));
+    if (generation !== state.generation) break;
+    state.queue.splice(0, batch.length); // retirés seulement une fois chargés, pour ne rien perdre en cas d'erreur
+    examined += wanted.length;
     found.push(...details.filter(d => ageAllowed(type, d)));
   }
-  return found.slice(0, BATCH);
+  return found;
 }
 
 // Charge une série de titres et les ajoute à la liste affichée.
@@ -195,21 +224,30 @@ const snapshot = (type, id, m) => ({ type, id: Number(id), title: titleOf(m), na
   poster_path: m.poster_path, vote_average: m.vote_average,
   platforms: m["watch/providers"] ? platformsOf(m) : m.platforms });
 
-// Range un titre dans « déjà vu » (hidden) ou « à voir » (later), avec possibilité d'annuler.
-function file(store, type, m) {
-  const k = keyOf(type, m.id);
-  const before = { hidden: state.hidden[k], later: state.later[k], results: state.results };
-  state[store][k] = snapshot(type, m.id, m);
-  if (store === "hidden") delete state.later[k];
+const WHY = { no: "pas intéressé", seen: "déjà vu" };
+
+// Range un titre : « no » (pas intéressé), « seen » (déjà vu) ou « later » (ma liste).
+function put(where, type, id, m) {
+  const k = keyOf(type, id);
+  const store = where === "later" ? "later" : "hidden";
+  state[store][k] = { ...snapshot(type, id, m), why: where };
+  delete state[store === "later" ? "hidden" : "later"][k];
   state.results = state.results?.filter(r => keyOf(r.type, r.id) !== k) ?? null;
   save("hidden", state.hidden);
   save("later", state.later);
+}
+
+// Même chose depuis une liste, avec possibilité d'annuler.
+function file(why, type, m) {
+  const k = keyOf(type, m.id);
+  const before = { hidden: state.hidden[k], later: state.later[k], results: state.results };
+  put(why, type, m.id, m);
   state.undo = {
-    text: titleOf(m) + (store === "hidden" ? " : déjà vu" : " : ajouté à ma liste"),
+    text: titleOf(m) + " : " + WHY[why],
     run: () => {
-      for (const s of ["hidden", "later"]) {
-        if (before[s]) state[s][k] = before[s]; else delete state[s][k];
-        save(s, state[s]);
+      for (const store of ["hidden", "later"]) {
+        if (before[store]) state[store][k] = before[store]; else delete state[store][k];
+        save(store, state[store]);
       }
       state.results = before.results;
       state.undo = null;
@@ -221,7 +259,7 @@ function file(store, type, m) {
   render();
 }
 
-// Glisser une carte : à gauche « déjà vu », à droite « ma liste ».
+// Glisser une carte : à gauche « pas intéressé », à droite « déjà vu ».
 function swipeable(el, onLeft, onRight) {
   const wrap = h("div", { class: "swipe" }, el);
   let x0 = null, y0 = 0, dx = 0, dragged = false;
@@ -271,19 +309,30 @@ function footer() {
 function setPref(change) {
   Object.assign(state.prefs, change);
   save("prefs", state.prefs);
-  state.results = null;
-  state.shown = {};
-  state.error = "";
-  state.loading = false;
-  state.generation++;
+  resetSearch();
   render();
+}
+
+// Menu d'années ; si les deux bornes sont inversées, on les remet dans l'ordre.
+function yearSelect(key, text) {
+  const now = new Date().getFullYear();
+  const select = h("select", { onchange: e => {
+    const next = { from: state.prefs.from, to: state.prefs.to, [key]: e.target.value };
+    if (next.from && next.to && next.from > next.to) [next.from, next.to] = [next.to, next.from];
+    setPref(next);
+  } }, h("option", { value: "" }, "Toutes"),
+    ...Array.from({ length: now - 1919 }, (_, i) => h("option", { value: String(now - i) }, String(now - i))));
+  select.value = state.prefs[key] || "";
+  return h("label", { class: "year" }, text, select);
 }
 
 function filterSummary() {
   const { platforms, ages, excluded } = state.prefs;
   const who = platforms.length === PLATFORMS.length ? "toutes les plateformes" : platforms.join(", ") || "aucune plateforme";
   const age = ages.length ? "âge : " + AGES.filter(([v]) => ages.includes(v)).map(([v, t]) => v === "0" ? t.toLowerCase() : v).join(", ") : "tous âges";
-  return [who, age, excluded.length ? `${excluded.length} genre(s) masqué(s)` : "tous genres"].join(", ");
+  const { from, to } = state.prefs;
+  const years = from && to ? `${from} à ${to}` : from ? `depuis ${from}` : to ? `jusqu'à ${to}` : "toutes années";
+  return [who, years, age, excluded.length ? `${excluded.length} genre(s) masqué(s)` : "tous genres"].join(", ");
 }
 
 function home() {
@@ -295,7 +344,7 @@ function home() {
   queueMicrotask(() => loadGenres(p.type));
   const list = h("div", { class: "col" }, ...results.map(m => swipeable(
     card(m, yearOf(m)),
-    () => file("hidden", m.type, m), () => file("later", m.type, m))));
+    () => file("no", m.type, m), () => file("seen", m.type, m))));
   const label = h("span", {}, `Note minimale : ${p.min} / 10`);
   const toggle = (name, on) => setPref({ platforms: on ? p.platforms.filter(n => n !== name) : [...p.platforms, name] });
   return [
@@ -306,6 +355,9 @@ function home() {
       h("input", { type: "range", min: 5, max: 9, step: 0.5, value: p.min,
         oninput: e => { label.textContent = `Note minimale : ${e.target.value} / 10`; },
         onchange: e => setPref({ min: Number(e.target.value) }) })),
+    h("div", { class: "row", role: "group", "aria-label": "Ordre" },
+      ...[["note", "Meilleures notes"], ["random", "Au hasard"]].map(([v, text]) =>
+        h("button", { "aria-pressed": String(p.sort === v), onclick: () => setPref({ sort: v }) }, text))),
     h("details", { class: "more", open: state.moreFilters ? "" : null,
       ontoggle: ev => { state.moreFilters = ev.target.open; } },
       h("summary", {}, "Plus de filtres · " + filterSummary()),
@@ -314,6 +366,8 @@ function home() {
       const on = p.platforms.includes(name);
       return h("button", { "aria-pressed": String(on), onclick: () => toggle(name, on) }, name);
     })),
+    h("span", {}, "Année de sortie"),
+    h("div", { class: "row" }, yearSelect("from", "De"), yearSelect("to", "À")),
     h("span", {}, "Âge conseillé"),
     h("div", { class: "chips", role: "group", "aria-label": "Âge conseillé" },
       ...AGES.map(([v, text]) => h("button", { "aria-pressed": String(p.ages.includes(v)),
@@ -323,13 +377,14 @@ function home() {
       ...(state.genres[p.type] || []).map(g => h("button", { "aria-pressed": String(!p.excluded.includes(g.id)),
         onclick: () => setPref({ excluded: flip(p.excluded, g.id) }) }, g.name))),
       )),
-    h("span", { class: "muted" }, "Glissez à gauche : déjà vu. À droite : ma liste."),
+    h("span", { class: "muted" }, "Glissez à gauche : pas intéressé. À droite : déjà vu."),
     list,
     state.error ? h("p", { role: "status" }, state.error) : null,
     state.loading ? h("p", { class: "muted", role: "status" }, "Recherche…")
       : h("button", { class: "primary", onclick: loadMore }, state.error ? "Réessayer" : "Voir plus"),
     h("div", { class: "row" },
       h("a", { class: "btn", href: "#/liste" }, "Ma liste"),
+      h("a", { class: "btn", href: "#/masques" }, "Masqués"),
       h("a", { class: "btn", href: "#/reglages" }, "Réglages")),
     footer(),
     toast(),
@@ -381,16 +436,17 @@ async function fiche(type, id) {
       e.target.value = state.notes[k] || "";
       save("notes", state.notes);
     } });
-  const flag = (store, name, textOn, textOff, cls) => h("button", { class: cls, "aria-pressed": String(!!state[store][k]),
+  const current = state.later[k] ? "later" : state.hidden[k] ? state.hidden[k].why || "seen" : "";
+  const flag = (where, text) => h("button", { "aria-pressed": String(current === where),
     onclick: () => {
-      if (state[store][k]) delete state[store][k];
-      else {
-        state[store][k] = snapshot(type, id, d);
-        state.results = state.results?.filter(m => keyOf(m.type, m.id) !== k) ?? null;
-      }
-      save(name, state[store]);
+      if (current === where) {
+        const store = where === "later" ? "later" : "hidden";
+        delete state[store][k];
+        save(store, state[store]);
+        resetSearch();
+      } else put(where, type, id, d);
       render();
-    } }, state[store][k] ? textOn : textOff);
+    } }, current === where ? text + " ✓" : text);
   return [
     h("a", { class: "btn", href: "#/" }, "← Retour"),
     d.poster_path ? h("img", { class: "poster", src: IMG + d.poster_path, alt: "" }) : null,
@@ -402,9 +458,8 @@ async function fiche(type, id) {
       h("span", { class: "score" }, score(d)),
       allocineLink(type, d),
       h("label", { class: "row" }, h("span", {}, "Ma note AlloCiné (sur 5)"), note)),
-    h("div", { class: "row" },
-      flag("hidden", "hidden", "Masqué (annuler)", "Déjà vu"),
-      flag("later", "later", "Dans ma liste ✓", "À voir plus tard")),
+    flag("later", "À voir plus tard"),
+    h("div", { class: "row" }, flag("no", "Pas intéressé"), flag("seen", "Déjà vu")),
     footer(),
   ];
 }
@@ -427,10 +482,28 @@ function liste() {
     h("h1", {}, "À voir plus tard"),
     ...(items.length ? items.map(([k, m]) => swipeable(
         card(m, state.notes[k] ? `AlloCiné ${state.notes[k]} (saisie)` : "AlloCiné à vérifier"),
-        () => file("hidden", m.type, m)))
+        () => file("no", m.type, m), () => file("seen", m.type, m)))
       : [h("p", {}, "Votre liste est vide.")]),
-    items.length ? h("span", { class: "muted" }, "Glissez à gauche une fois le titre vu.") : null,
+    items.length ? h("span", { class: "muted" }, "Glissez à gauche : pas intéressé. À droite : déjà vu.") : null,
     toast(),
+  ];
+}
+
+function masques() {
+  const items = Object.entries(state.hidden).reverse();
+  return [
+    h("a", { class: "btn", href: "#/" }, "← Retour"),
+    h("h1", {}, "Masqués"),
+    ...(items.length ? items.map(([k, m]) => h("div", { class: "col" },
+      card(m, WHY[m.why || "seen"]),
+      h("button", { "aria-label": "Rétablir " + titleOf(m), onclick: () => {
+        delete state.hidden[k];
+        save("hidden", state.hidden);
+        resetSearch();
+        render();
+      } }, "Rétablir")))
+      : [h("p", {}, "Aucun titre masqué.")]),
+    footer(),
   ];
 }
 
@@ -444,10 +517,7 @@ function reglages() {
     h("button", { class: "primary", onclick: () => {
       state.apiKey = input.value.trim();
       save("apiKey", state.apiKey);
-      state.results = null;
-      state.error = "";
-      state.loading = false;
-      state.generation++;
+      resetSearch();
       if (state.apiKey) location.hash = "#/";
     } }, "Enregistrer"),
     footer(),
@@ -464,6 +534,7 @@ async function render() {
   try {
     if (!state.apiKey || page === "reglages") nodes = reglages();
     else if (page === "liste") nodes = liste();
+    else if (page === "masques") nodes = masques();
     else if (page === "fiche" && (type === "movie" || type === "tv") && /^\d+$/.test(id)) nodes = await fiche(type, id);
     else nodes = home();
   } catch (e) {

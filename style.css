@@ -34,3 +34,4 @@ footer{font-size:12px;color:#B9BDC9}
 .year select{flex:1;min-width:0;height:46px;border-radius:10px;border:1px solid #7C8294;background:#14161C;color:inherit;font:inherit;padding:0 8px}
 .swipe[data-dir=left]::before{content:"Pas intéressé";justify-content:flex-end;background:#E98A7A}
 .swipe[data-dir=right]::before{content:"Déjà vu";background:#8FC7A0}
+.leaving{color:#E98A7A;font-size:13px;font-weight:700}

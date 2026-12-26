@@ -15,4 +15,4 @@ La saisir dans l'appli (Réglages). Ne jamais l'écrire dans ce dépôt.
 
 ## Sources des données
 Ce produit utilise l'API TMDB mais n'est ni approuvé ni certifié par TMDB.
-Disponibilités : JustWatch. Identifiants AlloCiné : Wikidata.
+Disponibilités : JustWatch. Départs prochains : Streaming Availability API (Movie of the Night). Identifiants AlloCiné : Wikidata.

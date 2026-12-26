@@ -19,7 +19,7 @@ function save(key, value) {
 
 const state = {
   apiKey: load("apiKey", ""),
-  prefs: load("prefs", { type: "movie", platforms: PLATFORMS.map(p => p.name), min: 7, age: "" }),
+  prefs: load("prefs", { type: "movie", platforms: PLATFORMS.map(p => p.name), min: 7, ages: [], excluded: [16] }),
   hidden: load("hidden", {}),
   later: load("later", {}),
   notes: load("notes", {}),
@@ -30,8 +30,19 @@ const state = {
   generation: 0,
   homeScroll: 0,
   moreFilters: false,
+  genres: {},
   undo: null,
 };
+
+// Pastilles d'âge (aucune cochée : pas de filtre). 16 = animation, décochée par défaut.
+const AGES = [["0", "Tous publics"], ["10", "10 ans"], ["12", "12 ans"], ["16", "16 ans"], ["18", "18 et +"], ["?", "Non indiqué"]];
+if (!state.prefs.excluded) state.prefs.excluded = [16];
+if (!state.prefs.ages) {
+  const max = state.prefs.age;
+  state.prefs.ages = max === "" || max === undefined ? []
+    : AGES.map(([v]) => v).filter(v => v !== "?" && Number(v) <= Number(max));
+  delete state.prefs.age;
+}
 
 // Répare les séries enregistrées avec un mauvais type par la version précédente.
 for (const name of ["hidden", "later"]) {
@@ -74,7 +85,15 @@ const score = m => "TMDB " + m.vote_average.toFixed(1).replace(".", ",") + " / 1
 // Plateformes choisies où le titre est inclus dans l'abonnement en France.
 function platformsOf(detail) {
   const flat = detail["watch/providers"]?.results?.FR?.flatrate || [];
-  return selected().filter(p => flat.some(f => p.ids.includes(f.provider_id))).map(p => p.name);
+  return selected().flatMap(p => {
+    const found = flat.find(f => p.ids.includes(f.provider_id));
+    return found ? [{ name: p.name, logo: found.logo_path }] : [];
+  });
+}
+function logos(platforms) {
+  return platforms?.length ? h("span", { class: "logos" }, ...platforms.map(p => p.logo
+    ? h("img", { src: "https://image.tmdb.org/t/p/w92" + p.logo, alt: p.name, title: p.name })
+    : h("span", { class: "muted" }, p.name))) : null;
 }
 const getDetail = (type, id) => tmdb(`/${type}/${id}`, {
   append_to_response: "watch/providers,external_ids," + (type === "movie" ? "release_dates" : "content_ratings") });
@@ -90,10 +109,19 @@ function ageOf(type, d) {
   return ages.length ? Math.max(...ages) : null;
 }
 function ageAllowed(type, d) {
-  const max = state.prefs.age;
-  if (max === "" || max === undefined) return true;
+  if (!state.prefs.ages.length) return true;
   const age = ageOf(type, d);
-  return age !== null && age <= Number(max);
+  const pill = age === null ? "?" : age >= 18 ? "18" : age >= 16 ? "16" : age >= 12 ? "12" : age >= 10 ? "10" : "0";
+  return state.prefs.ages.includes(pill);
+}
+
+async function loadGenres(type) {
+  if (state.genres[type]) return;
+  state.genres[type] = []; // évite de redemander pendant le chargement
+  try {
+    state.genres[type] = (await tmdb(`/genre/${type}/list`)).genres;
+    render();
+  } catch { delete state.genres[type]; }
 }
 
 async function search() {
@@ -108,11 +136,14 @@ async function search() {
     "vote_count.gte": 200,
     sort_by: "popularity.desc",
   };
+  const excluded = state.prefs.excluded;
+  if (excluded.length) params.without_genres = excluded.join(",");
   const first = await tmdb("/discover/" + type, params);
   const pages = Math.min(first.total_pages, 500);
   const free = m => {
     const k = keyOf(type, m.id);
-    return !state.hidden[k] && !state.later[k] && !state.shown[k];
+    return !state.hidden[k] && !state.later[k] && !state.shown[k] &&
+      !(m.genre_ids || []).some(g => excluded.includes(g));
   };
   const pool = new Map();
   // Pages tirées au hasard, jusqu'à avoir assez de titres encore jamais proposés.
@@ -121,7 +152,7 @@ async function search() {
     const data = page === 1 ? first : await tmdb("/discover/" + type, { ...params, page });
     data.results.filter(free).forEach(m => pool.set(m.id, m));
     // Avec un filtre d'âge, une partie des titres sera écartée : il en faut davantage.
-    if (pool.size >= (state.prefs.age ? BATCH * 6 : BATCH)) break;
+    if (pool.size >= (state.prefs.ages.length ? BATCH * 6 : BATCH)) break;
   }
   const candidates = [...pool.values()].sort(() => Math.random() - 0.5).slice(0, BATCH * 6);
   const found = [];
@@ -147,7 +178,7 @@ async function loadMore() {
     state.results = [...(state.results || []), ...found];
     if (!found.length) state.error = state.results.length
       ? "Plus d'autres titres avec ces critères."
-      : "Aucun titre trouvé. Baissez la note minimale ou élargissez l'âge.";
+      : "Aucun titre trouvé. Baissez la note minimale ou élargissez l'âge ou les genres.";
   } catch (e) {
     if (generation !== state.generation) return;
     state.error = e.message;
@@ -157,7 +188,8 @@ async function loadMore() {
 }
 
 const snapshot = (type, id, m) => ({ type, id: Number(id), title: titleOf(m), name: titleOf(m),
-  poster_path: m.poster_path, vote_average: m.vote_average });
+  poster_path: m.poster_path, vote_average: m.vote_average,
+  platforms: m["watch/providers"] ? platformsOf(m) : m.platforms });
 
 // Range un titre dans « déjà vu » (hidden) ou « à voir » (later), avec possibilité d'annuler.
 function file(store, type, m) {
@@ -218,12 +250,14 @@ function toast() {
 }
 
 function card(item, extra) {
+  const platforms = item["watch/providers"] ? platformsOf(item) : item.platforms;
   return h("a", { class: "card", href: `#/fiche/${item.type}/${item.id}` },
     item.poster_path ? h("img", { src: IMG + item.poster_path, alt: "" }) : h("div", { class: "ph" }),
     h("div", { class: "col" },
       h("strong", {}, titleOf(item)),
       h("span", { class: "muted" }, extra),
-      h("span", { class: "score" }, score(item))));
+      h("span", { class: "score" }, score(item)),
+      logos(platforms)));
 }
 
 function footer() {
@@ -242,10 +276,10 @@ function setPref(change) {
 }
 
 function filterSummary() {
-  const { platforms, age } = state.prefs;
+  const { platforms, ages, excluded } = state.prefs;
   const who = platforms.length === PLATFORMS.length ? "toutes les plateformes" : platforms.join(", ") || "aucune plateforme";
-  const ages = age === undefined || age === "" ? "tous âges" : age === "0" ? "tous publics" : `≤ ${age} ans`;
-  return who + ", " + ages;
+  const age = ages.length ? "âge : " + AGES.filter(([v]) => ages.includes(v)).map(([v, t]) => v === "?" || v === "0" ? t.toLowerCase() : v).join(", ") : "tous âges";
+  return [who, age, excluded.length ? `${excluded.length} genre(s) masqué(s)` : "tous genres"].join(", ");
 }
 
 function home() {
@@ -253,8 +287,10 @@ function home() {
   // La liste se remplit toute seule à l'ouverture et après un changement de filtre.
   if (!state.results && !state.loading && !state.error) queueMicrotask(loadMore);
   const results = state.results || [];
+  const flip = (list, v) => list.includes(v) ? list.filter(x => x !== v) : [...list, v];
+  queueMicrotask(() => loadGenres(p.type));
   const list = h("div", { class: "col" }, ...results.map(m => swipeable(
-    card(m, [yearOf(m), platformsOf(m).join(", ")].filter(Boolean).join(" · ")),
+    card(m, yearOf(m)),
     () => file("hidden", m.type, m), () => file("later", m.type, m))));
   const label = h("span", {}, `Note minimale : ${p.min} / 10`);
   const toggle = (name, on) => setPref({ platforms: on ? p.platforms.filter(n => n !== name) : [...p.platforms, name] });
@@ -274,10 +310,14 @@ function home() {
       const on = p.platforms.includes(name);
       return h("button", { "aria-pressed": String(on), onclick: () => toggle(name, on) }, name);
     })),
-    h("span", {}, "Âge du public"),
-    h("div", { class: "row ages", role: "group", "aria-label": "Âge du public" },
-      ...[["", "Tous"], [0, "Tous publics"], [10, "≤ 10 ans"], [12, "≤ 12 ans"], [16, "≤ 16 ans"]].map(([v, text]) =>
-        h("button", { "aria-pressed": String(String(p.age ?? "") === String(v)), onclick: () => setPref({ age: String(v) }) }, text))),
+    h("span", {}, "Âge conseillé"),
+    h("div", { class: "chips", role: "group", "aria-label": "Âge conseillé" },
+      ...AGES.map(([v, text]) => h("button", { "aria-pressed": String(p.ages.includes(v)),
+        onclick: () => setPref({ ages: flip(p.ages, v) }) }, text))),
+    h("span", {}, "Genres"),
+    h("div", { class: "chips", role: "group", "aria-label": "Genres" },
+      ...(state.genres[p.type] || []).map(g => h("button", { "aria-pressed": String(!p.excluded.includes(g.id)),
+        onclick: () => setPref({ excluded: flip(p.excluded, g.id) }) }, g.name))),
       )),
     h("span", { class: "muted" }, "Glissez à gauche : déjà vu. À droite : ma liste."),
     list,
@@ -328,7 +368,7 @@ async function fiche(type, id) {
   const age = ageOf(type, d);
   const meta = [d.genres?.map(g => g.name).join(", "), length,
     age === null ? "" : age === 0 ? "tous publics" : `${age} ans et plus`,
-    where.length ? "sur " + where.join(", ") : "plus inclus dans vos abonnements"].filter(Boolean).join(" · ");
+    where.length ? "sur " + where.map(p => p.name).join(", ") : "plus inclus dans vos abonnements"].filter(Boolean).join(" · ");
   const note = h("input", { type: "text", inputmode: "decimal", placeholder: "ex. 3,9", value: state.notes[k] || "", size: 6,
     onchange: e => {
       const v = e.target.value.trim().replace(".", ",");
@@ -352,6 +392,7 @@ async function fiche(type, id) {
     d.poster_path ? h("img", { class: "poster", src: IMG + d.poster_path, alt: "" }) : null,
     h("h1", {}, titleOf(d)),
     h("span", { class: "muted" }, meta),
+    logos(where),
     h("p", {}, d.overview || "Pas de résumé en français."),
     h("div", { class: "box" },
       h("span", { class: "score" }, score(d)),
@@ -364,8 +405,19 @@ async function fiche(type, id) {
   ];
 }
 
+async function completePlatforms() {
+  const missing = Object.values(state.later).filter(m => !m.platforms);
+  if (!missing.length) return;
+  await Promise.all(missing.map(async m => {
+    try { m.platforms = platformsOf(await getDetail(m.type, m.id)); } catch { m.platforms = []; }
+  }));
+  save("later", state.later);
+  render();
+}
+
 function liste() {
   const items = Object.entries(state.later);
+  queueMicrotask(completePlatforms);
   return [
     h("a", { class: "btn", href: "#/" }, "← Retour"),
     h("h1", {}, "À voir plus tard"),

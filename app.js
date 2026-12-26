@@ -29,8 +29,17 @@ const state = {
   error: "",
   generation: 0,
   homeScroll: 0,
+  moreFilters: false,
   undo: null,
 };
+
+// Répare les séries enregistrées avec un mauvais type par la version précédente.
+for (const name of ["hidden", "later"]) {
+  state[name] = Object.fromEntries(Object.values(state[name])
+    .map(m => ({ ...m, type: m.type === "movie" ? "movie" : "tv" }))
+    .map(m => [m.type + ":" + m.id, m]));
+  save(name, state[name]);
+}
 
 // Crée un élément sans jamais interpréter les textes venus des API comme du HTML.
 function h(tag, props = {}, ...children) {
@@ -118,7 +127,7 @@ async function search() {
   const found = [];
   for (let i = 0; i < candidates.length && found.length < BATCH; i += BATCH) {
     const details = await Promise.all(candidates.slice(i, i + BATCH)
-      .map(async m => ({ type, ...(await getDetail(type, m.id)) })));
+      .map(async m => ({ ...(await getDetail(type, m.id)), type })));
     found.push(...details.filter(d => ageAllowed(type, d)));
   }
   return found.slice(0, BATCH);
@@ -172,7 +181,7 @@ function file(store, type, m) {
     },
   };
   clearTimeout(file.timer);
-  file.timer = setTimeout(() => { state.undo = null; render(); }, 5000);
+  file.timer = setTimeout(() => { state.undo = null; document.querySelector(".toast")?.remove(); }, 5000);
   render();
 }
 
@@ -232,6 +241,13 @@ function setPref(change) {
   render();
 }
 
+function filterSummary() {
+  const { platforms, age } = state.prefs;
+  const who = platforms.length === PLATFORMS.length ? "toutes les plateformes" : platforms.join(", ") || "aucune plateforme";
+  const ages = age === undefined || age === "" ? "tous âges" : age === "0" ? "tous publics" : `≤ ${age} ans`;
+  return who + ", " + ages;
+}
+
 function home() {
   const p = state.prefs;
   // La liste se remplit toute seule à l'ouverture et après un changement de filtre.
@@ -246,26 +262,31 @@ function home() {
     h("h1", {}, "Ce soir, on regarde quoi ?"),
     h("div", { class: "row" }, ...[["movie", "Films"], ["tv", "Séries"]].map(([t, text]) =>
       h("button", { "aria-pressed": String(p.type === t), onclick: () => setPref({ type: t }) }, text))),
-    h("div", { class: "row" }, ...PLATFORMS.map(({ name }) => {
-      const on = p.platforms.includes(name);
-      return h("button", { "aria-pressed": String(on), onclick: () => toggle(name, on) }, name);
-    })),
     h("label", { class: "col" }, label,
       h("input", { type: "range", min: 5, max: 9, step: 0.5, value: p.min,
         oninput: e => { label.textContent = `Note minimale : ${e.target.value} / 10`; },
         onchange: e => setPref({ min: Number(e.target.value) }) })),
+    h("details", { class: "more", open: state.moreFilters ? "" : null,
+      ontoggle: ev => { state.moreFilters = ev.target.open; } },
+      h("summary", {}, "Plus de filtres · " + filterSummary()),
+      h("div", { class: "col" },
+    h("div", { class: "row" }, ...PLATFORMS.map(({ name }) => {
+      const on = p.platforms.includes(name);
+      return h("button", { "aria-pressed": String(on), onclick: () => toggle(name, on) }, name);
+    })),
     h("span", {}, "Âge du public"),
     h("div", { class: "row ages", role: "group", "aria-label": "Âge du public" },
       ...[["", "Tous"], [0, "Tous publics"], [10, "≤ 10 ans"], [12, "≤ 12 ans"], [16, "≤ 16 ans"]].map(([v, text]) =>
         h("button", { "aria-pressed": String(String(p.age ?? "") === String(v)), onclick: () => setPref({ age: String(v) }) }, text))),
-    h("div", { class: "row" },
-      h("a", { class: "btn", href: "#/liste" }, "Ma liste"),
-      h("a", { class: "btn", href: "#/reglages" }, "Réglages")),
+      )),
     h("span", { class: "muted" }, "Glissez à gauche : déjà vu. À droite : ma liste."),
     list,
     state.error ? h("p", { role: "status" }, state.error) : null,
     state.loading ? h("p", { class: "muted", role: "status" }, "Recherche…")
       : h("button", { class: "primary", onclick: loadMore }, state.error ? "Réessayer" : "Voir plus"),
+    h("div", { class: "row" },
+      h("a", { class: "btn", href: "#/liste" }, "Ma liste"),
+      h("a", { class: "btn", href: "#/reglages" }, "Réglages")),
     footer(),
     toast(),
   ];
@@ -287,6 +308,14 @@ async function allocineUrl(type, detail) {
       ? `https://www.allocine.fr/film/fichefilm_gen_cfilm=${id}.html`
       : `https://www.allocine.fr/series/ficheserie_gen_cserie=${id}.html`;
   } catch { return fallback; }
+}
+
+// Le bouton mène d'abord à la recherche AlloCiné, puis à la fiche exacte dès qu'elle est connue.
+function allocineLink(type, d) {
+  const link = h("a", { class: "btn primary", target: "_blank", rel: "noopener",
+    href: "https://www.allocine.fr/rechercher/?q=" + encodeURIComponent(titleOf(d)) }, "Voir sur AlloCiné");
+  allocineUrl(type, d).then(url => { link.href = url; });
+  return link;
 }
 
 async function fiche(type, id) {
@@ -326,7 +355,7 @@ async function fiche(type, id) {
     h("p", {}, d.overview || "Pas de résumé en français."),
     h("div", { class: "box" },
       h("span", { class: "score" }, score(d)),
-      h("a", { class: "btn primary", href: await allocineUrl(type, d), target: "_blank", rel: "noopener" }, "Voir sur AlloCiné"),
+      allocineLink(type, d),
       h("label", { class: "row" }, h("span", {}, "Ma note AlloCiné (sur 5)"), note)),
     h("div", { class: "row" },
       flag("hidden", "hidden", "Masqué (annuler)", "Déjà vu"),
@@ -374,6 +403,8 @@ async function render() {
   const mine = ++turn;
   const [, page, type, id] = location.hash.split("/");
   let nodes;
+  if (page === "fiche" && !app.querySelector(".box"))
+    app.replaceChildren(h("a", { class: "btn", href: "#/" }, "← Retour"), h("p", { class: "muted" }, "Chargement…"));
   try {
     if (!state.apiKey || page === "reglages") nodes = reglages();
     else if (page === "liste") nodes = liste();

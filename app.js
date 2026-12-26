@@ -35,14 +35,17 @@ const state = {
 };
 
 // Pastilles d'âge (aucune cochée : pas de filtre). 16 = animation, décochée par défaut.
-const AGES = [["0", "Tous publics"], ["10", "10 ans"], ["12", "12 ans"], ["16", "16 ans"], ["18", "18 et +"], ["?", "Non indiqué"]];
+const AGES = [["0", "Tous publics"], ["10", "10 ans"], ["12", "12 ans"], ["16", "16 ans"], ["18", "18 et +"]];
 if (!state.prefs.excluded) state.prefs.excluded = [16];
 if (!state.prefs.ages) {
   const max = state.prefs.age;
   state.prefs.ages = max === "" || max === undefined ? []
-    : AGES.map(([v]) => v).filter(v => v !== "?" && Number(v) <= Number(max));
+    : AGES.map(([v]) => v).filter(v => Number(v) <= Number(max));
   delete state.prefs.age;
 }
+
+// Ancienne pastille « Non indiqué » : ces titres sont désormais toujours affichés.
+state.prefs.ages = state.prefs.ages.filter(v => v !== "?");
 
 // Répare les séries enregistrées avec un mauvais type par la version précédente.
 for (const name of ["hidden", "later"]) {
@@ -111,7 +114,8 @@ function ageOf(type, d) {
 function ageAllowed(type, d) {
   if (!state.prefs.ages.length) return true;
   const age = ageOf(type, d);
-  const pill = age === null ? "?" : age >= 18 ? "18" : age >= 16 ? "16" : age >= 12 ? "12" : age >= 10 ? "10" : "0";
+  if (age === null) return true; // âge inconnu : on garde le titre
+  const pill = age >= 18 ? "18" : age >= 16 ? "16" : age >= 12 ? "12" : age >= 10 ? "10" : "0";
   return state.prefs.ages.includes(pill);
 }
 
@@ -278,7 +282,7 @@ function setPref(change) {
 function filterSummary() {
   const { platforms, ages, excluded } = state.prefs;
   const who = platforms.length === PLATFORMS.length ? "toutes les plateformes" : platforms.join(", ") || "aucune plateforme";
-  const age = ages.length ? "âge : " + AGES.filter(([v]) => ages.includes(v)).map(([v, t]) => v === "?" || v === "0" ? t.toLowerCase() : v).join(", ") : "tous âges";
+  const age = ages.length ? "âge : " + AGES.filter(([v]) => ages.includes(v)).map(([v, t]) => v === "0" ? t.toLowerCase() : v).join(", ") : "tous âges";
   return [who, age, excluded.length ? `${excluded.length} genre(s) masqué(s)` : "tous genres"].join(", ");
 }
 

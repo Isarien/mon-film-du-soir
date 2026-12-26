@@ -1,6 +1,7 @@
 "use strict";
 const API = "https://api.themoviedb.org/3";
 const IMG = "https://image.tmdb.org/t/p/w342";
+const BATCH = 12;
 const PLATFORMS = [
   { name: "Netflix", ids: [8, 1796] },
   { name: "Prime Video", ids: [119, 2100] },
@@ -18,12 +19,17 @@ function save(key, value) {
 
 const state = {
   apiKey: load("apiKey", ""),
-  prefs: load("prefs", { type: "movie", platforms: PLATFORMS.map(p => p.name), min: 7 }),
+  prefs: load("prefs", { type: "movie", platforms: PLATFORMS.map(p => p.name), min: 7, age: "" }),
   hidden: load("hidden", {}),
   later: load("later", {}),
   notes: load("notes", {}),
   results: null,
   shown: {},
+  loading: false,
+  error: "",
+  generation: 0,
+  homeScroll: 0,
+  undo: null,
 };
 
 // Crée un élément sans jamais interpréter les textes venus des API comme du HTML.
@@ -61,8 +67,25 @@ function platformsOf(detail) {
   const flat = detail["watch/providers"]?.results?.FR?.flatrate || [];
   return selected().filter(p => flat.some(f => p.ids.includes(f.provider_id))).map(p => p.name);
 }
-const getDetail = (type, id) =>
-  tmdb(`/${type}/${id}`, { append_to_response: "watch/providers,external_ids" });
+const getDetail = (type, id) => tmdb(`/${type}/${id}`, {
+  append_to_response: "watch/providers,external_ids," + (type === "movie" ? "release_dates" : "content_ratings") });
+
+// Âge minimum conseillé en France : 0 pour tous publics, null si TMDB ne l'indique pas.
+function ageOf(type, d) {
+  const fr = list => list?.results?.find(r => r.iso_3166_1 === "FR");
+  const labels = type === "movie"
+    ? (fr(d.release_dates)?.release_dates || []).map(r => r.certification)
+    : [fr(d.content_ratings)?.rating];
+  const ages = labels.map(l => /^(u|tp|tous publics?)$/i.test(l || "") ? 0 : Number(/\d+/.exec(l || "")?.[0] ?? NaN))
+    .filter(n => !Number.isNaN(n));
+  return ages.length ? Math.max(...ages) : null;
+}
+function ageAllowed(type, d) {
+  const max = state.prefs.age;
+  if (max === "" || max === undefined) return true;
+  const age = ageOf(type, d);
+  return age !== null && age <= Number(max);
+}
 
 async function search() {
   const { type, min } = state.prefs;
@@ -78,19 +101,111 @@ async function search() {
   };
   const first = await tmdb("/discover/" + type, params);
   const pages = Math.min(first.total_pages, 500);
-  const free = m => !state.hidden[keyOf(type, m.id)] && !state.shown[keyOf(type, m.id)];
-  let pool = [];
-  // Pages tirées au hasard, jusqu'à avoir trois titres encore jamais proposés.
+  const free = m => {
+    const k = keyOf(type, m.id);
+    return !state.hidden[k] && !state.later[k] && !state.shown[k];
+  };
+  const pool = new Map();
+  // Pages tirées au hasard, jusqu'à avoir assez de titres encore jamais proposés.
   const order = Array.from({ length: pages }, (_, i) => i + 1).sort(() => Math.random() - 0.5);
   for (const page of order.slice(0, 8)) {
     const data = page === 1 ? first : await tmdb("/discover/" + type, { ...params, page });
-    pool = pool.concat(data.results.filter(free));
-    if (pool.length >= 3) break;
+    data.results.filter(free).forEach(m => pool.set(m.id, m));
+    // Avec un filtre d'âge, une partie des titres sera écartée : il en faut davantage.
+    if (pool.size >= (state.prefs.age ? BATCH * 6 : BATCH)) break;
   }
-  if (!pool.length && Object.keys(state.shown).length) { state.shown = {}; return search(); }
-  const picks = pool.sort(() => Math.random() - 0.5).slice(0, 3);
-  picks.forEach(m => { state.shown[keyOf(type, m.id)] = true; });
-  return Promise.all(picks.map(async m => ({ type, ...(await getDetail(type, m.id)) })));
+  const candidates = [...pool.values()].sort(() => Math.random() - 0.5).slice(0, BATCH * 6);
+  const found = [];
+  for (let i = 0; i < candidates.length && found.length < BATCH; i += BATCH) {
+    const details = await Promise.all(candidates.slice(i, i + BATCH)
+      .map(async m => ({ type, ...(await getDetail(type, m.id)) })));
+    found.push(...details.filter(d => ageAllowed(type, d)));
+  }
+  return found.slice(0, BATCH);
+}
+
+// Charge une série de titres et les ajoute à la liste affichée.
+async function loadMore() {
+  if (state.loading) return;
+  const generation = state.generation;
+  state.loading = true;
+  state.error = "";
+  render();
+  try {
+    const found = await search();
+    if (generation !== state.generation) return;
+    found.forEach(m => { state.shown[keyOf(m.type, m.id)] = true; });
+    state.results = [...(state.results || []), ...found];
+    if (!found.length) state.error = state.results.length
+      ? "Plus d'autres titres avec ces critères."
+      : "Aucun titre trouvé. Baissez la note minimale ou élargissez l'âge.";
+  } catch (e) {
+    if (generation !== state.generation) return;
+    state.error = e.message;
+  }
+  state.loading = false;
+  render();
+}
+
+const snapshot = (type, id, m) => ({ type, id: Number(id), title: titleOf(m), name: titleOf(m),
+  poster_path: m.poster_path, vote_average: m.vote_average });
+
+// Range un titre dans « déjà vu » (hidden) ou « à voir » (later), avec possibilité d'annuler.
+function file(store, type, m) {
+  const k = keyOf(type, m.id);
+  const before = { hidden: state.hidden[k], later: state.later[k], results: state.results };
+  state[store][k] = snapshot(type, m.id, m);
+  if (store === "hidden") delete state.later[k];
+  state.results = state.results?.filter(r => keyOf(r.type, r.id) !== k) ?? null;
+  save("hidden", state.hidden);
+  save("later", state.later);
+  state.undo = {
+    text: titleOf(m) + (store === "hidden" ? " : déjà vu" : " : ajouté à ma liste"),
+    run: () => {
+      for (const s of ["hidden", "later"]) {
+        if (before[s]) state[s][k] = before[s]; else delete state[s][k];
+        save(s, state[s]);
+      }
+      state.results = before.results;
+      state.undo = null;
+      render();
+    },
+  };
+  clearTimeout(file.timer);
+  file.timer = setTimeout(() => { state.undo = null; render(); }, 5000);
+  render();
+}
+
+// Glisser une carte : à gauche « déjà vu », à droite « ma liste ».
+function swipeable(el, onLeft, onRight) {
+  const wrap = h("div", { class: "swipe" }, el);
+  let x0 = null, y0 = 0, dx = 0, dragged = false;
+  const reset = () => { x0 = null; dx = 0; el.style.transform = ""; wrap.removeAttribute("data-dir"); };
+  el.setAttribute("draggable", "false");
+  el.addEventListener("dragstart", e => e.preventDefault());
+  el.addEventListener("pointerdown", e => { x0 = e.clientX; y0 = e.clientY; dx = 0; dragged = false; });
+  el.addEventListener("pointermove", e => {
+    if (x0 === null) return;
+    const x = e.clientX - x0;
+    if (!dragged && (Math.abs(x) < 12 || Math.abs(x) < Math.abs(e.clientY - y0))) return;
+    if (!dragged) { dragged = true; el.setPointerCapture(e.pointerId); }
+    dx = x > 0 && !onRight ? 0 : x;
+    el.style.transform = `translateX(${dx}px)`;
+    if (dx) wrap.setAttribute("data-dir", dx < 0 ? "left" : "right");
+  });
+  el.addEventListener("pointerup", () => {
+    const d = dx;
+    reset();
+    if (d < -90) onLeft(); else if (d > 90 && onRight) onRight();
+  });
+  el.addEventListener("pointercancel", reset);
+  el.addEventListener("click", e => { if (dragged) e.preventDefault(); });
+  return wrap;
+}
+
+function toast() {
+  return state.undo && h("div", { class: "toast", role: "status" },
+    h("span", {}, state.undo.text), h("button", { onclick: state.undo.run }, "Annuler"));
 }
 
 function card(item, extra) {
@@ -111,21 +226,20 @@ function setPref(change) {
   save("prefs", state.prefs);
   state.results = null;
   state.shown = {};
+  state.error = "";
+  state.loading = false;
+  state.generation++;
   render();
 }
 
 function home() {
   const p = state.prefs;
-  const list = h("div", { class: "col", "aria-live": "polite" });
-  const run = async () => {
-    list.replaceChildren(h("p", { class: "muted" }, "Recherche…"));
-    try { state.results = await search(); render(); }
-    catch (e) { list.replaceChildren(h("p", {}, e.message)); }
-  };
-  if (state.results) {
-    const cards = state.results.map(m => card(m, [yearOf(m), platformsOf(m).join(", ")].filter(Boolean).join(" · ")));
-    list.append(...(cards.length ? cards : [h("p", {}, "Aucun titre trouvé. Baissez la note minimale.")]));
-  }
+  // La liste se remplit toute seule à l'ouverture et après un changement de filtre.
+  if (!state.results && !state.loading && !state.error) queueMicrotask(loadMore);
+  const results = state.results || [];
+  const list = h("div", { class: "col" }, ...results.map(m => swipeable(
+    card(m, [yearOf(m), platformsOf(m).join(", ")].filter(Boolean).join(" · ")),
+    () => file("hidden", m.type, m), () => file("later", m.type, m))));
   const label = h("span", {}, `Note minimale : ${p.min} / 10`);
   const toggle = (name, on) => setPref({ platforms: on ? p.platforms.filter(n => n !== name) : [...p.platforms, name] });
   return [
@@ -140,12 +254,20 @@ function home() {
       h("input", { type: "range", min: 5, max: 9, step: 0.5, value: p.min,
         oninput: e => { label.textContent = `Note minimale : ${e.target.value} / 10`; },
         onchange: e => setPref({ min: Number(e.target.value) }) })),
-    list,
-    h("button", { class: "primary", onclick: run }, state.results ? "3 autres idées" : "Trouver 3 idées"),
+    h("span", {}, "Âge du public"),
+    h("div", { class: "row ages", role: "group", "aria-label": "Âge du public" },
+      ...[["", "Tous"], [0, "Tous publics"], [10, "≤ 10 ans"], [12, "≤ 12 ans"], [16, "≤ 16 ans"]].map(([v, text]) =>
+        h("button", { "aria-pressed": String(String(p.age ?? "") === String(v)), onclick: () => setPref({ age: String(v) }) }, text))),
     h("div", { class: "row" },
       h("a", { class: "btn", href: "#/liste" }, "Ma liste"),
       h("a", { class: "btn", href: "#/reglages" }, "Réglages")),
+    h("span", { class: "muted" }, "Glissez à gauche : déjà vu. À droite : ma liste."),
+    list,
+    state.error ? h("p", { role: "status" }, state.error) : null,
+    state.loading ? h("p", { class: "muted", role: "status" }, "Recherche…")
+      : h("button", { class: "primary", onclick: loadMore }, state.error ? "Réessayer" : "Voir plus"),
     footer(),
+    toast(),
   ];
 }
 
@@ -174,7 +296,9 @@ async function fiche(type, id) {
   const length = minutes ? `${Math.floor(minutes / 60)} h ${String(minutes % 60).padStart(2, "0")}`
     : d.number_of_seasons ? `${d.number_of_seasons} saison(s)` : "";
   const where = platformsOf(d);
+  const age = ageOf(type, d);
   const meta = [d.genres?.map(g => g.name).join(", "), length,
+    age === null ? "" : age === 0 ? "tous publics" : `${age} ans et plus`,
     where.length ? "sur " + where.join(", ") : "plus inclus dans vos abonnements"].filter(Boolean).join(" · ");
   const note = h("input", { type: "text", inputmode: "decimal", placeholder: "ex. 3,9", value: state.notes[k] || "", size: 6,
     onchange: e => {
@@ -187,10 +311,11 @@ async function fiche(type, id) {
   const flag = (store, name, textOn, textOff, cls) => h("button", { class: cls, "aria-pressed": String(!!state[store][k]),
     onclick: () => {
       if (state[store][k]) delete state[store][k];
-      else state[store][k] = { type, id: Number(id), title: titleOf(d), name: titleOf(d),
-        poster_path: d.poster_path, vote_average: d.vote_average };
+      else {
+        state[store][k] = snapshot(type, id, d);
+        state.results = state.results?.filter(m => keyOf(m.type, m.id) !== k) ?? null;
+      }
       save(name, state[store]);
-      if (store === "hidden") state.results = state.results?.filter(m => keyOf(m.type, m.id) !== k) ?? null;
       render();
     } }, state[store][k] ? textOn : textOff);
   return [
@@ -215,8 +340,12 @@ function liste() {
   return [
     h("a", { class: "btn", href: "#/" }, "← Retour"),
     h("h1", {}, "À voir plus tard"),
-    ...(items.length ? items.map(([k, m]) => card(m, state.notes[k] ? `AlloCiné ${state.notes[k]} (saisie)` : "AlloCiné à vérifier"))
+    ...(items.length ? items.map(([k, m]) => swipeable(
+        card(m, state.notes[k] ? `AlloCiné ${state.notes[k]} (saisie)` : "AlloCiné à vérifier"),
+        () => file("hidden", m.type, m)))
       : [h("p", {}, "Votre liste est vide.")]),
+    items.length ? h("span", { class: "muted" }, "Glissez à gauche une fois le titre vu.") : null,
+    toast(),
   ];
 }
 
@@ -230,6 +359,10 @@ function reglages() {
     h("button", { class: "primary", onclick: () => {
       state.apiKey = input.value.trim();
       save("apiKey", state.apiKey);
+      state.results = null;
+      state.error = "";
+      state.loading = false;
+      state.generation++;
       if (state.apiKey) location.hash = "#/";
     } }, "Enregistrer"),
     footer(),
@@ -251,5 +384,11 @@ async function render() {
   }
   if (mine === turn) app.replaceChildren(...nodes.filter(Boolean));
 }
-addEventListener("hashchange", () => { render(); scrollTo(0, 0); });
+// Retrouve la position dans la liste au retour d'une fiche.
+addEventListener("hashchange", async e => {
+  const isHome = url => ["", "#/"].includes(new URL(url).hash);
+  if (isHome(e.oldURL)) state.homeScroll = scrollY;
+  await render();
+  scrollTo(0, isHome(e.newURL) ? state.homeScroll : 0);
+});
 render();

@@ -1,6 +1,6 @@
 # Mon film du soir
 
-Trois idées de films ou de séries parmi Netflix, Prime Video et Disney+ (France).
+Des idées de films ou de séries parmi Netflix, Prime Video et Disney+ (France).
 
 ## Mise en ligne (GitHub Pages)
 1. Dépôt > Settings > Pages.
